@@ -1,9 +1,8 @@
+local playState = reaper.GetPlayState()
 
-
-local playState =  reaper.GetPlayState()
-
-local playPositionSeconds = 0.0
-if (playState & 1 == 1) or (playState & 4 == 4) then
+local playPositionSeconds
+if playState ~= 0 then
+    -- Playing, paused, or recording: use the latency-compensated playback position.
     playPositionSeconds = reaper.GetPlayPosition()
 else
     playPositionSeconds = reaper.GetCursorPosition()
@@ -11,12 +10,10 @@ end
 
 local timeCode = reaper.format_timestr_pos(playPositionSeconds, "", 5)
 
-local _, rectag = reaper.GetSetProjectInfo_String(0, "RECTAG","", false)
+local _, rectag = reaper.GetSetProjectInfo_String(0, "RECTAG", "", false)
 
-local clipboardText = ""
-if rectag == "" then
-    clipboardText = timeCode
-else
+local clipboardText = timeCode
+if rectag and rectag ~= "" then
     clipboardText = rectag .. "\n" .. timeCode
 end
 
