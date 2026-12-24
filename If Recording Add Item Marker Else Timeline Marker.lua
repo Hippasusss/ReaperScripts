@@ -1,14 +1,10 @@
-function main()
-    insertItemMarker     = 42385
-    insertTimelineMarker = 40157
-    
-    isRecording = reaper.GetPlayState() == 5
+local insertItemMarker = 42385
+local insertTimelineMarker = 40157
 
-    if isRecording then 
-        reaper.Main_OnCommand(insertItemMarker, 1)
-    else
-        reaper.Main_OnCommand(insertTimelineMarker, 1)
-    end
+local isRecording = (reaper.GetPlayState() & 4) ~= 0
+
+if isRecording then
+    reaper.Main_OnCommand(insertItemMarker, 1)
+else
+    reaper.Main_OnCommand(insertTimelineMarker, 1)
 end
-
-main()
