@@ -1,37 +1,38 @@
+local function main()
+    if reaper.CountSelectedTracks(0) == 0 then return end
 
-function main()
-  numberOfTracks = reaper.CountSelectedTracks(0)
-  tracksToDuplicate = {}
-  
-  --Keep a note of the original track selection
-  for i = 0, numberOfTracks - 1 do
-    currentTrack = reaper.GetSelectedTrack( 0, i )
-    table.insert(tracksToDuplicate, currentTrack) 
-  end
-  
-  -- Duplicate Selected Tracks
-  reaper.Main_OnCommand( 40062, 1 )
-  
-  --Select the duplicated tracks by selecting the tracks next to the originals 
-  for i = 1, #tracksToDuplicate do
-    reaper.SetTrackSelected( tracksToDuplicate[i],  false )
-    if tracksToDuplicate[i+1] ~= nil then
-      reaper.SetTrackSelected(GetNextTrack(tracksToDuplicate[i]), true)
+    -- Record existing track GUIDs so the newly created duplicates can be found
+    -- regardless of where REAPER inserts them.
+    local existingTracks = {}
+    for i = 0, reaper.CountTracks(0) - 1 do
+        existingTracks[reaper.GetTrackGUID(reaper.GetTrack(0, i))] = true
     end
-  end
-  
-end
-  
-    
-function GetNextTrack(track)
-  trackNumber = reaper.GetMediaTrackInfo_Value( track, "IP_TRACKNUMBER" )
-  if trackNumber + 1 <= reaper.CountTracks(0) then
-    return reaper.GetTrack( 0, trackNumber + 1 )
-  end
-end
 
-function print(message)
-  reaper.ShowConsoleMsg(message.. "\n")
+    reaper.Undo_BeginBlock()
+    reaper.PreventUIRefresh(1)
+
+    reaper.Main_OnCommand(40062, 1) -- Track: Duplicate tracks
+
+    local duplicates = {}
+    for i = 0, reaper.CountTracks(0) - 1 do
+        local track = reaper.GetTrack(0, i)
+        if not existingTracks[reaper.GetTrackGUID(track)] then
+            duplicates[#duplicates + 1] = track
+        end
+    end
+
+    if #duplicates > 0 then
+        for i = 0, reaper.CountTracks(0) - 1 do
+            reaper.SetTrackSelected(reaper.GetTrack(0, i), false)
+        end
+        for _, track in ipairs(duplicates) do
+            reaper.SetTrackSelected(track, true)
+        end
+    end
+
+    reaper.PreventUIRefresh(-1)
+    reaper.Undo_EndBlock("Duplicate Tracks and Select Duplicated Tracks", 0)
+    reaper.UpdateArrange()
 end
 
 main()
