@@ -1,56 +1,45 @@
-import pickle
-import os.path
-from googleapiclient.discovery import build
-from google_auth_oauthlib.flow import InstalledAppFlow
-from google.auth.transport.requests import Request
-
-import webbrowser
-
-from email.mime.text import MIMEText
 import base64
+import html
+import os
+import re
+import webbrowser
+from email.mime.text import MIMEText
+from urllib.parse import quote
 
-SCOPES = ['https://www.googleapis.com/auth/gmail.compose']
-EMAIL = 'danny@postelectricstudio.com'
+from googleapiclient.discovery import build
 
-def createMessage(name, link, to = " "):
-    messageFile = open('email.html', 'r', encoding="utf-8")
-    messageString = messageFile.read()
+EMAIL = os.environ.get("GMAIL_SENDER", "danny@postelectricstudio.com")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+TEMPLATE_FILE = os.path.join(BASE_DIR, "email.html")
 
-    messageString = messageString.replace("NAME", name)
-    messageString = messageString.replace("LINK", link)
 
-    print("")
-    print(messageString)
-    message = MIMEText(messageString, 'html')
+def buildService(credentials):
+    return build("gmail", "v1", credentials=credentials, cache_discovery=False)
 
-    message['to'] = to
-    message['from'] = EMAIL
-    message['subject'] = 'File Link'
-    rawMessage = base64.urlsafe_b64encode(message.as_string().encode("utf-8"))
-    return { 'raw': rawMessage.decode("utf-8") }
 
-def createDraftEmail(service, name, link):
-    message = {'message': createMessage(name, link)}
-    draft = service.users().drafts().create(userId=EMAIL, body=message).execute()
-    print("Draft id: {}\nDraft message: {}".format(draft['id'], draft['message']))
-    webbrowser.open("https://mail.google.com/mail/u/0/#drafts")
+def createMessage(name, link, to=""):
+    with open(TEMPLATE_FILE, "r", encoding="utf-8") as template_file:
+        template = template_file.read()
+
+    replacements = {
+        "NAME": html.escape(name),
+        "LINK": html.escape(link, quote=True),
+    }
+    # Single-pass replacement prevents a client name containing "LINK" from being replaced again.
+    messageString = re.sub(r"NAME|LINK", lambda match: replacements[match.group(0)], template)
+
+    message = MIMEText(messageString, "html", "utf-8")
+    if to and to.strip():
+        message["to"] = to.strip()
+    message["from"] = EMAIL
+    message["subject"] = "File Link"
+    rawMessage = base64.urlsafe_b64encode(message.as_bytes()).decode("utf-8")
+    return {"raw": rawMessage}
+
+
+def createDraftEmail(service, name, link, to=""):
+    message = {"message": createMessage(name, link, to=to)}
+    draft = service.users().drafts().create(userId="me", body=message).execute()
+    print("Draft id: {}".format(draft.get("id")))
+    webbrowser.open("https://mail.google.com/mail/?authuser={}#drafts".format(quote(EMAIL)))
     return draft
-
-def authoriseGmail():
-    creds = None
-    if os.path.exists('token.pickle'):
-        with open('token.pickle', 'rb') as token:
-            creds = pickle.load(token)
-    # If there are no (valid) credentials available, let the user log in.
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-        else:
-            flow = InstalledAppFlow.from_client_secrets_file('client_secrets.json', SCOPES)
-            creds = flow.run_local_server(port=0)
-        # Save the credentials for the next run
-        with open('token.pickle', 'wb') as token:
-            pickle.dump(creds, token)
-
-    mail = build('gmail', 'v1', credentials=creds)
-    return mail

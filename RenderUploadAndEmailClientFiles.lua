@@ -1,94 +1,286 @@
+local PYTHON_DRIVER_ARGS_MARKER = "--args-file"
 
---TODO: make this a relative path and stick all the python stuff in the same DIR
-DRIVERPATH = ".\\Drive\\driver.py\""
-
-function main()
-    setRenderSettings()
-    exportPath = getExportPath()
-    renameRegions()
-
-    renderProject()
-    worked, clientName= reaper.GetUserInputs( "Client Name", 1, "Client Name:", "")
-
-    pythonCommand = string.format("python %s \"%s\" %s", DRIVERPATH, exportPath, clientName)
-    print(pythonCommand)
-    os.execute(pythonCommand)
+local function log(message)
+    reaper.ShowConsoleMsg(tostring(message) .. "\n")
 end
 
-function getExportPath()
-    _, projectPath = reaper.EnumProjects(-1)
-    projectPath = splitFileName(projectPath)
-    _, exportDirectoryName = reaper.GetSetProjectInfo_String(0, "RENDER_FILE", " ", false)
-    fullPath = projectPath .. exportDirectoryName
-    return fullPath 
+local function showError(message)
+    reaper.ShowMessageBox(tostring(message), "Render Upload Email", 0)
 end
 
-function setRenderSettings()
-    today = os.date('%d%m%y')
+local function scriptDirectory()
+    local source = debug.getinfo(1, "S").source
+    if source:sub(1, 1) == "@" then source = source:sub(2) end
+    return source:match("^(.*)[/\\][^/\\]*$") or "."
+end
 
-    reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", 3, true)
+local function findDriverPath()
+    local dir = scriptDirectory()
+    local candidates = {
+        dir .. "/Drive/driver.py",
+        dir .. "/driver.py",
+        reaper.GetResourcePath() .. "/Scripts/Drive/driver.py",
+    }
+    for _, path in ipairs(candidates) do
+        if reaper.file_exists(path) then return path end
+    end
+    return nil
+end
+
+local function isWindows()
+    return package.config:sub(1, 1) == "\\"
+end
+
+local function shellQuote(value)
+    if isWindows() then
+        return '"' .. tostring(value):gsub('"', '\\"') .. '"'
+    end
+    return "'" .. tostring(value):gsub("'", "'\\''") .. "'"
+end
+
+local function trim(value)
+    if not value then return "" end
+    return (value:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function splitSemicolonList(value)
+    local result = {}
+    if not value then return result end
+    for part in value:gmatch("[^;]+") do
+        local trimmed = trim(part)
+        if trimmed ~= "" then result[#result + 1] = trimmed end
+    end
+    return result
+end
+
+local function getExportPath()
+    local _, projectPath = reaper.EnumProjects(-1)
+    if not projectPath or projectPath == "" then
+        return nil, "Save the project before rendering so the export folder can be determined."
+    end
+    local projectDir = projectPath:match("^(.*)[/\\][^/\\]*$")
+    if not projectDir then
+        return nil, "Could not determine the project folder from:\n" .. tostring(projectPath)
+    end
+
+    local _, exportDirectoryName = reaper.GetSetProjectInfo_String(0, "RENDER_FILE", "", false)
+    exportDirectoryName = trim(exportDirectoryName)
+    if exportDirectoryName == "" then
+        return projectDir
+    end
+
+    local isAbsolute = exportDirectoryName:match("^[/\\]") ~= nil or exportDirectoryName:match("^[A-Za-z]:[/\\]") ~= nil
+    if isAbsolute then
+        return (exportDirectoryName:gsub("[/\\]+$", ""))
+    end
+    local separator = isWindows() and "\\" or "/"
+    local relativeName = exportDirectoryName:gsub("^[/\\]+", ""):gsub("[/\\]+$", "")
+    return (projectDir:gsub("[/\\]+$", "") .. separator .. relativeName)
+end
+
+local RENDER_SETTING_KEYS = {
+    "RENDER_BOUNDSFLAG",
+    "RENDER_SRATE",
+    "RENDER_TAILFLAG",
+    "RENDER_TAILMS",
+    "RENDER_ADDTOPROJ",
+    "RENDER_SETTINGS",
+}
+
+local function snapshotRenderSettings()
+    local snapshot = { numeric = {}, renderFile = "" }
+    for _, key in ipairs(RENDER_SETTING_KEYS) do
+        snapshot.numeric[key] = reaper.GetSetProjectInfo(0, key, 0, false)
+    end
+    local _, renderFile = reaper.GetSetProjectInfo_String(0, "RENDER_FILE", "", false)
+    snapshot.renderFile = renderFile or ""
+    return snapshot
+end
+
+local function restoreRenderSettings(snapshot)
+    if not snapshot then return end
+    for _, key in ipairs(RENDER_SETTING_KEYS) do
+        if snapshot.numeric[key] ~= nil then
+            reaper.GetSetProjectInfo(0, key, snapshot.numeric[key], true)
+        end
+    end
+    reaper.GetSetProjectInfo_String(0, "RENDER_FILE", snapshot.renderFile, true)
+end
+
+local function setRenderSettings()
+    local today = os.date("%d%m%y")
+
+    reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", 3, true) -- All project regions
     reaper.GetSetProjectInfo(0, "RENDER_SRATE", 48000, true)
-    reaper.GetSetProjectInfo(0, "RENDER_TAILFLAG", 8, true)
+    reaper.GetSetProjectInfo(0, "RENDER_TAILFLAG", 8, true) -- Apply tail to all project regions
     reaper.GetSetProjectInfo(0, "RENDER_TAILMS", 1000, true)
     reaper.GetSetProjectInfo(0, "RENDER_ADDTOPROJ", 0, true)
     reaper.GetSetProjectInfo(0, "RENDER_SETTINGS", 16, true)
 
-    reaper.GetSetProjectInfo_String(0, "RENDER_FILE", "Export"..today, true)
-    -- left to use file naming that's specified in the render window
+    reaper.GetSetProjectInfo_String(0, "RENDER_FILE", "Export" .. today, true)
+    -- Region/file naming pattern is left to the project's render settings.
 end
 
--- Reanames regions to their id number if they have a default name (from item name or no name) 
-function renameRegions()
-    numRegMark, numMarkers, numRegions = reaper.CountProjectMarkers(0)
-    for id = 1, numRegMark do
-        retval, isRegion, startPosition, endPostiion, name, regIndex = reaper.EnumProjectMarkers(id)
-        if isRegion and (string.match(name, ".wav") or isEmpty(name)) then
-            reaper.SetProjectMarker(regIndex, true, startPosition, endPostiion, regIndex)
+-- Renames regions to their index number when they have a default (.wav) name or no name.
+local function renameRegions()
+    local numRegMark = reaper.CountProjectMarkers(0)
+    local changed = false
+    for index = 0, numRegMark - 1 do
+        local retval, isRegion, startPosition, endPosition, name, indexNumber = reaper.EnumProjectMarkers(index)
+        if retval ~= 0 and isRegion and indexNumber then
+            local regionName = name or ""
+            local defaultName = regionName == "" or regionName:lower():match("%.wav$") ~= nil
+            if defaultName then
+                reaper.SetProjectMarker(indexNumber, true, startPosition, endPosition, tostring(indexNumber))
+                changed = true
+            end
         end
     end
+    return changed
 end
 
-function print(toPrint)
-    reaper.ShowConsoleMsg(toPrint)
-end
-
-function isEmpty(s)
-  return s == nil or s == ''
-end
-
-function renderProject()
+local function renderProject()
     reaper.Main_OnCommand(41824, 0)
 end
 
-function splitFileName(path)
-	-- Returns the Path, Filename, and Extension as 3 values
-	return string.match(path, "(.-)([^\\]-([^\\%.]+))$")
+local function targetExists(target, exportPath)
+    if reaper.file_exists(target) then return true end
+    local baseName = target:match("([^/\\]+)$")
+    if baseName then
+        local separator = isWindows() and "\\" or "/"
+        if reaper.file_exists(exportPath .. separator .. baseName) then return true end
+    end
+    return false
+end
+
+local function verifyRenderedFiles(exportPath, targets)
+    if #targets > 0 then
+        local missing = {}
+        for _, target in ipairs(targets) do
+            if not targetExists(target, exportPath) then
+                missing[#missing + 1] = target
+            end
+        end
+        if #missing > 0 then
+            return false, "These rendered files were not found:\n" .. table.concat(missing, "\n")
+        end
+        return true
+    end
+    local firstFile = reaper.EnumerateFiles(exportPath, -1)
+    if not firstFile then
+        return false, "No rendered files were found in:\n" .. exportPath
+    end
+    return true
+end
+
+local function writeArgsFile(exportPath, clientName)
+    local tempDir = os.getenv("TEMP") or os.getenv("TMP") or os.getenv("TMPDIR") or "/tmp"
+    tempDir = tempDir:gsub("[/\\]+$", "")
+    local separator = isWindows() and "\\" or "/"
+    local argsPath = tempDir .. separator .. "reaper_render_upload_" .. tostring(os.time()) ..
+        "_" .. tostring(math.random(100000, 999999)) .. ".txt"
+    local file, err = io.open(argsPath, "w")
+    if not file then
+        return nil, "Could not create temporary arguments file:\n" .. tostring(err)
+    end
+    file:write(exportPath, "\n", clientName, "\n")
+    file:close()
+    return argsPath
+end
+
+local function runUploadDriver(driverPath, exportPath, clientName)
+    local argsPath, argsErr = writeArgsFile(exportPath, clientName)
+    if not argsPath then return false, argsErr end
+
+    local pythonCommand = os.getenv("REAPER_PYTHON")
+    if not pythonCommand or pythonCommand == "" then
+        pythonCommand = isWindows() and "python" or "python3"
+    end
+    local command = shellQuote(pythonCommand) .. " " .. shellQuote(driverPath) ..
+        " " .. PYTHON_DRIVER_ARGS_MARKER .. " " .. shellQuote(argsPath)
+    log("Running: " .. command)
+
+    local result = reaper.ExecProcess(command, 0)
+    os.remove(argsPath)
+    if not result then
+        return false, "Could not launch Python. Make sure Python 3 and the packages in Drive/requirements.txt are installed."
+    end
+
+    log(result)
+    local exitLine = result:match("^([^\r\n]*)") or ""
+    local success = exitLine == "0" or exitLine == ""
+    if not success then
+        return false, "The upload/email script failed:\n" .. result
+    end
+    return true, result
+end
+
+local function main()
+    -- Ask for the client name before rendering or changing project settings.
+    local worked, clientName = reaper.GetUserInputs("Client Name", 1, "Client Name:", "")
+    if not worked then return end
+    clientName = trim(clientName)
+    if clientName == "" then
+        showError("A client name is required.")
+        return
+    end
+    if clientName:find("[\r\n]") then
+        showError("The client name must be a single line.")
+        return
+    end
+
+    local driverPath = findDriverPath()
+    if not driverPath then
+        showError("Could not find Drive/driver.py next to this script.")
+        return
+    end
+
+    local renderSnapshot = snapshotRenderSettings()
+    setRenderSettings()
+
+    local exportPath, pathErr = getExportPath()
+    if not exportPath then
+        restoreRenderSettings(renderSnapshot)
+        showError(pathErr)
+        return
+    end
+
+    reaper.RecursiveCreateDirectory(exportPath, 0)
+
+    reaper.Undo_BeginBlock()
+    local renameOk, renameResult = xpcall(renameRegions, debug.traceback)
+    reaper.Undo_EndBlock("Rename render regions to index numbers", 0)
+    if not renameOk then
+        restoreRenderSettings(renderSnapshot)
+        showError("Renaming regions failed:\n" .. tostring(renameResult))
+        return
+    end
+
+    local _, targetsString = reaper.GetSetProjectInfo_String(0, "RENDER_TARGETS", "", false)
+    local targets = splitSemicolonList(targetsString)
+
+    local renderOk, renderErr = xpcall(renderProject, debug.traceback)
+    restoreRenderSettings(renderSnapshot)
+
+    if not renderOk then
+        showError("Rendering failed:\n" .. tostring(renderErr))
+        return
+    end
+
+    local filesOk, filesErr = verifyRenderedFiles(exportPath, targets)
+    if not filesOk then
+        showError(filesErr)
+        return
+    end
+
+    local uploadOk, uploadErr = runUploadDriver(driverPath, exportPath, clientName)
+    if not uploadOk then
+        showError(uploadErr)
+        return
+    end
+
+    log("Done. Export folder: " .. exportPath)
+    reaper.UpdateArrange()
 end
 
 main()
-
--- reaper.GetSetProjectInfo( project, desc, value, is_set )
--- RENDER_SETTINGS : &(1|2)=0:master mix, &1=stems+master mix, &2=stems only, &4=multichannel tracks to multichannel files, &8=use render matrix, &16=tracks with only mono media to mono files, &32=selected media items, &64=selected media items via master
--- RENDER_BOUNDSFLAG : 0=custom time bounds, 1=entire project, 2=time selection, 3=all project regions, 4=selected media items, 5=selected project regions
--- RENDER_CHANNELS : number of channels in rendered file
--- RENDER_SRATE : sample rate of rendered file (or 0 for project sample rate)
--- RENDER_STARTPOS : render start time when RENDER_BOUNDSFLAG=0
--- RENDER_ENDPOS : render end time when RENDER_BOUNDSFLAG=0
--- RENDER_TAILFLAG : apply render tail setting when rendering: &1=custom time bounds, &2=entire project, &4=time selection, &8=all project regions, &16=selected media items, &32=selected project regions
--- RENDER_TAILMS : tail length in ms to render (only used if RENDER_BOUNDSFLAG and RENDER_TAILFLAG are set)
--- RENDER_ADDTOPROJ : 1=add rendered files to project
--- RENDER_DITHER : &1=dither, &2=noise shaping, &4=dither stems, &8=noise shaping on stems
--- PROJECT_SRATE : samplerate (ignored unless PROJECT_SRATE_USE set)
--- PROJECT_SRATE_USE : set to 1 if project samplerate is used
-    
--- retval, valuestrNeedBig = reaper.GetSetProjectInfo_String( project, desc, valuestrNeedBig, is_set )
--- MARKER_GUID:X : get the GUID (unique ID) of the marker or region with index X, where X is the index passed to EnumProjectMarkers, not necessarily the displayed number
--- RECORD_PATH : recording directory -- may be blank or a relative path, to get the effective path see GetProjectPathEx()
--- RENDER_FILE : render directory
--- RENDER_PATTERN : render file name (may contain wildcards)
--- RENDER_METADATA : get or set the metadata saved with the project (not metadata embedded in project media). Example, ID3 album name metadata: "ID3:TALB" to get, "ID3:TALB|my album name" to set.
--- RENDER_TARGETS : semicolon separated list of files that would be written if the project is rendered using the most recent render settings
--- RENDER_FORMAT : base64-encoded sink configuration (see project files, etc). Callers can also pass a simple 4-byte string (non-base64-encoded), e.g. "evaw" or "l3pm", to use default settings for that sink type.
--- RENDER_FORMAT2 : base64-encoded secondary sink configuration. Callers can also pass a simple 4-byte string (non-base64-encoded), e.g. "evaw" or "l3pm", to use default settings for that sink type, or "" to disable secondary render.
---     Formats available on this machine:
---     "wave" "aiff" "iso " "ddp " "flac" "mp3l" "oggv" "OggS" "FFMP" "GIF " "LCF " "wvpk"
