@@ -5,3 +5,17 @@
 
 sws_python.py
 sws_python64.py
+
+# Google OAuth credentials and tokens (never commit these)
+Drive/client_secrets.json
+Drive/token.json
+Drive/token.pickle
+Drive/credentials.json
+Drive/settings.yaml
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Render outputs created by RenderUploadAndEmailClientFiles.lua
+Export*/
