@@ -1,44 +1,22 @@
-
-
-function main()
-  
-  all = reaper.GetToggleCommandState(40311)
-  one = reaper.GetToggleCommandState(40310)
-  
-  reaper.SetToggleCommandState( 0, 40309, 1)
-  
-
-  amountOfSelectedItems = reaper.CountSelectedMediaItems(0)
-  itemsToDelete = {}
-  
-  for i = 0, amountOfSelectedItems-1  do
-    currentItem = reaper.GetSelectedMediaItem(0, i) -- Get selected item i
-    table.insert(itemsToDelete, currentItem) 
-  end
-  for i = 1, #itemsToDelete do
-    track = reaper.GetMediaItemTrack(itemsToDelete[i])
-    reaper.DeleteTrackMediaItem(track, itemsToDelete[i])
-  end
-    
-  if all == 1 then 
-    reaper.SetToggleCommandState(0,1, 40311)
-    return
-  elseif one == 1 then 
-    reaper.SetToggleCommandState(0,1, 40310)
-    return
-  else 
-    reaper.SetToggleCommandState(0,1, 40309)
-    return
-  end 
+-- Deleting via DeleteTrackMediaItem does not apply ripple editing, so there is
+-- no need to touch REAPER's ripple mode (which SetToggleCommandState cannot change anyway).
+local selectedItems = {}
+for i = 0, reaper.CountSelectedMediaItems(0) - 1 do
+    local item = reaper.GetSelectedMediaItem(0, i)
+    if item then selectedItems[#selectedItems + 1] = item end
 end
+if #selectedItems == 0 then return end
 
-function deleteMediaItem(mediaItem)
-  reaper.DeleteTrackMediaItem(reaper.GetMediaItemTrack(mediaItem),mediaItem)
+reaper.Undo_BeginBlock()
+reaper.PreventUIRefresh(1)
+for _, item in ipairs(selectedItems) do
+    if reaper.ValidatePtr(item, "MediaItem*") then
+        local track = reaper.GetMediaItem_Track(item)
+        if track then
+            reaper.DeleteTrackMediaItem(track, item)
+        end
+    end
 end
-
-function print(message)
-  reaper.ShowConsoleMsg(message.. "\n")
-end
-  
-main()
+reaper.PreventUIRefresh(-1)
+reaper.Undo_EndBlock("Delete Items Without Ripple", 0)
 reaper.UpdateArrange()
